@@ -1,0 +1,201 @@
+"use client";
+
+import {
+  BookmarkPlus,
+  Check,
+  Copy,
+  CornerDownRight,
+  Download,
+  FileText,
+} from "lucide-react";
+import { memo, useCallback, useState } from "react";
+import {
+  compactTextSurface,
+  overlayPanel,
+  overlayTextShadow,
+} from "@/components/compact/compactTextStyles";
+import { TurnStepper } from "@/components/copilot/TurnStepper";
+import SafeMarkdown from "@/components/SafeMarkdown";
+import { Button } from "@/components/ui/button";
+import { Kbd } from "@/components/ui/Kbd";
+import { copyToClipboard, downloadTextFile } from "@/lib/browser-utils";
+
+interface OutputCardProps {
+  completion: string;
+  onSave: () => Promise<boolean> | boolean | void;
+  focusedQuestion?: string;
+  isSummary?: boolean;
+  turnsCount?: number;
+  activeTurnIndex?: number;
+  canGoPrevTurn?: boolean;
+  canGoNextTurn?: boolean;
+  onPrevTurn?: () => void;
+  onNextTurn?: () => void;
+}
+
+export const OutputCard = memo(function OutputCard({
+  completion,
+  onSave,
+  focusedQuestion,
+  isSummary = false,
+  turnsCount = 0,
+  activeTurnIndex = 0,
+  canGoPrevTurn = false,
+  canGoNextTurn = false,
+  onPrevTurn,
+  onNextTurn,
+}: OutputCardProps) {
+  const [copied, setCopied] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const handleSaveClick = useCallback(async () => {
+    if (!completion.trim()) return;
+    const ok = await onSave();
+    if (ok !== false) {
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1800);
+    }
+  }, [completion, onSave]);
+
+  const handleCopy = useCallback(async () => {
+    if (!completion.trim()) return;
+    if (await copyToClipboard(completion)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }
+  }, [completion]);
+
+  const handleDownload = useCallback(() => {
+    if (!completion.trim()) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    downloadTextFile(completion, `copilot-output-${stamp}.md`);
+  }, [completion]);
+
+  return (
+    <div
+      className={`flex h-full min-h-0 flex-1 flex-col overflow-hidden ${overlayPanel}`}
+    >
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border-default px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {isSummary ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded border border-info/30 bg-info/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.05em] text-info">
+              <FileText className="h-3 w-3" aria-hidden />
+              Call summary
+            </span>
+          ) : (
+            <span
+              className={`shrink-0 font-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-text-tertiary ${overlayTextShadow}`}
+            >
+              Answer
+            </span>
+          )}
+
+          {turnsCount > 0 && onPrevTurn && onNextTurn && (
+            <TurnStepper
+              turnsCount={turnsCount}
+              activeTurnIndex={activeTurnIndex}
+              canGoPrev={canGoPrevTurn}
+              canGoNext={canGoNextTurn}
+              onPrev={onPrevTurn}
+              onNext={onNextTurn}
+            />
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {completion.trim() && (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 shrink-0 gap-1 px-2 text-[11px] text-text-secondary hover:text-text-primary"
+                onClick={() => void handleCopy()}
+                title="Copy output as Markdown"
+                aria-label="Copy output as Markdown"
+              >
+                {copied ? (
+                  <Check className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="hidden sm:inline">
+                  {copied ? "Copied" : "Copy"}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 shrink-0 gap-1 px-2 text-[11px] text-text-secondary hover:text-text-primary"
+                onClick={handleDownload}
+                title="Download output as Markdown (.md)"
+                aria-label="Download output as Markdown"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">.md</span>
+              </Button>
+            </>
+          )}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={!completion.trim()}
+            className="h-7 shrink-0 gap-1.5 text-[11px]"
+            onClick={() => void handleSaveClick()}
+          >
+            {saved ? (
+              <Check className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+            ) : (
+              <BookmarkPlus className="h-3.5 w-3.5 shrink-0" />
+            )}
+            {saved ? "Saved" : "Save note"}
+          </Button>
+        </div>
+      </div>
+
+      {focusedQuestion?.trim() && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-border-subtle bg-surface-inset/50 px-4 py-1.5 text-[11px] text-text-secondary">
+          <CornerDownRight
+            className="h-3 w-3 shrink-0 text-accent-text"
+            aria-hidden
+          />
+          <span className="min-w-0 truncate" title={focusedQuestion}>
+            {focusedQuestion}
+          </span>
+        </div>
+      )}
+
+      <div
+        data-copilot-scroll
+        className="custom-scrollbar scroll-fade-y min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5"
+      >
+        {!completion ? (
+          <div
+            className={`flex h-full min-h-[80px] flex-col items-start justify-center px-1 ${overlayTextShadow}`}
+          >
+            <p className="text-sm font-medium text-text-secondary">
+              Ready when you are
+            </p>
+            <p className="mt-1 inline-flex flex-wrap items-center gap-1.5 text-xs text-text-tertiary">
+              Capture live audio, then press
+              <Kbd keys="↵" size="sm" />
+              or click any transcript line to answer — or turn on{" "}
+              <span className="font-medium text-text-secondary">
+                Auto-Answer
+              </span>{" "}
+              for hands-free replies.
+            </p>
+          </div>
+        ) : (
+          <div
+            className={`prose prose-invert prose-sm max-w-none text-sm leading-relaxed text-text-primary ${compactTextSurface} ${overlayTextShadow}`}
+          >
+            <SafeMarkdown>{completion}</SafeMarkdown>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});

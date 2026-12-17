@@ -1,0 +1,335 @@
+"use client";
+
+import { trackAnalyticsEvent } from "@/lib/analytics";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useSharedAskChat } from "@/components/AskChatProvider";
+import { useCopilotSession } from "@/components/CopilotSessionProvider";
+import { ContextCard } from "@/components/copilot/ContextCard";
+import { OutputCard } from "@/components/copilot/OutputCard";
+import { TranscriptionCard } from "@/components/copilot/TranscriptionCard";
+import { useInterviewContext } from "@/components/InterviewContextProvider";
+import { AlertBanner } from "@/components/shell/AlertBanner";
+import { useTab } from "@/components/TabContext";
+import { useTranscription } from "@/components/TranscriptionContext";
+import type { GlobalShortcutAction } from "@/electron";
+import { useClientReady } from "@/hooks/useClientReady";
+import { useAutoAnswer, useCopilotSubmit } from "@/hooks/useCopilotSubmit";
+import { GLOBAL_SHORTCUT_DOM_EVENT } from "@/hooks/useGlobalShortcuts";
+import { useStickToBottom } from "@/hooks/useStickToBottom";
+import { isEditableTarget } from "@/lib/browser-utils";
+import { buildContextBlock } from "@/lib/prompt-context";
+import { FLAGS, type HistoryData } from "@/lib/types";
+
+interface CopilotProps {
+  addInSavedData: (data: HistoryData) => Promise<boolean> | boolean | void;
+  isActive?: boolean;
+}
+
+export function Copilot({ addInSavedData, isActive = false }: CopilotProps) {
+  const isClientReady = useClientReady();
+  const { compactMode } = useTab();
+  const {
+    interviewNotes,
+    resumeText,
+    resumeFileName,
+    jobDescription,
+    setInterviewNotes,
+    setJobDescription,
+    setResumeParsed,
+    clearResume,
+    isLoading: contextLoading,
+    isSaving,
+    error: contextError,
+  } = useInterviewContext();
+
+  const {
+    transcriptionSegments,
+    sessionState,
+    clearTranscription,
+    getTranscribedText,
+    hasRestoredTranscript,
+  } = useTranscription();
+  const {
+    autoAnswer,
+    setAutoAnswer,
+    autoAnswerStatus,
+    focusedQuestion,
+    setFocusedQuestion,
+    turns,
+    activeTurnIndex,
+    canGoPrevTurn,
+    canGoNextTurn,
+    goPrevTurn,
+    goNextTurn,
+    clearTurns,
+  } = useCopilotSession();
+  const { reset: resetAskChat, messages: askMessages } = useSharedAskChat();
+  const {
+    ref: transcriptionBoxRef,
+    showLatest,
+    handleScroll: handleTranscriptScroll,
+    scrollToLatest,
+  } = useStickToBottom(transcriptionSegments);
+
+  const effectiveBg = useMemo(
+    () =>
+      buildContextBlock({
+        existingBg: interviewNotes,
+        resumeText,
+        jobDescription,
+      }),
+    [interviewNotes, resumeText, jobDescription],
+  );
+
+  const {
+    completion,
+    setCompletion,
+    isLoading,
+    activeFlag,
+    error,
+    setError,
+    generate,
+    submit,
+    submitQuestion,
+    stop,
+    regenerate,
+    canRegenerate,
+  } = useCopilotSubmit({
+    flag: FLAGS.COPILOT,
+    bg: effectiveBg,
+    getTranscribedText,
+  });
+
+  useAutoAnswer({
+    enabled: isActive && !compactMode,
+    isBusy: isLoading,
+    onTrigger: (question) => void submitQuestion(question, FLAGS.COPILOT),
+  });
+
+  const handleAnswerLine = useCallback(
+    (lineText: string) => {
+      const trimmed = lineText.trim();
+      if (!trimmed || isLoading) return;
+      setFocusedQuestion(trimmed);
+      void submitQuestion(trimmed, FLAGS.COPILOT);
+    },
+    [isLoading, setFocusedQuestion, submitQuestion],
+  );
+
+  const handleSummarize = useCallback(() => {
+    if (isLoading && activeFlag === FLAGS.SUMMARIZER) {
+      stop();
+      return;
+    }
+    if (isLoading) return;
+    void generate(FLAGS.SUMMARIZER);
+  }, [activeFlag, generate, isLoading, stop]);
+
+  const formRef = useRef<HTMLFormElement>(null);
+
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent) => {
+      if (isEditableTarget(event.target, { includeButtons: true })) return;
+
+      if (event.key === "Enter") {
+        if ((event.metaKey || event.ctrlKey) && event.shiftKey) {
+          event.preventDefault();
+          handleSummarize();
+          return;
+        }
+        if (event.altKey || event.shiftKey) return;
+        event.preventDefault();
+        formRef.current?.dispatchEvent(
+          new Event("submit", { cancelable: true, bubbles: true }),
+        );
+      }
+    },
+    [handleSummarize],
+  );
+
+  useEffect(() => {
+    if (!isActive) return;
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [handleKeyDown, isActive]);
+
+  useEffect(() => {
+    if (compactMode) return;
+    const onGlobalAction = (event: Event) => {
+      const action = (event as CustomEvent<GlobalShortcutAction>).detail;
+      if (action === "generate-answer") {
+        if (isLoading && activeFlag !== FLAGS.SUMMARIZER) {
+          stop();
+        } else if (!isLoading && getTranscribedText().trim()) {
+          void generate(FLAGS.COPILOT);
+        }
+        return;
+      }
+      if (action === "generate-summary") {
+        handleSummarize();
+      }
+    };
+    window.addEventListener(GLOBAL_SHORTCUT_DOM_EVENT, onGlobalAction);
+    return () =>
+      window.removeEventListener(GLOBAL_SHORTCUT_DOM_EVENT, onGlobalAction);
+  }, [
+    activeFlag,
+    compactMode,
+    generate,
+    getTranscribedText,
+    handleSummarize,
+    isLoading,
+    stop,
+  ]);
+
+  const handleSave = async (): Promise<boolean> => {
+    const activeTurn =
+      activeTurnIndex >= 0 ? turns[activeTurnIndex] : undefined;
+    const resolvedMode =
+      activeTurn?.kind === "summarizer" ? "summarizer" : "copilot";
+    const ok = await addInSavedData({
+      data: completion,
+      tag: resolvedMode === "copilot" ? "Copilot" : "Summarizer",
+    });
+    if (ok !== false) {
+      trackAnalyticsEvent("completion_saved", {
+        mode: resolvedMode,
+        completion_length: completion.length,
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const handleNewSession = useCallback(() => {
+    stop();
+    clearTranscription();
+    setCompletion("");
+    setError(null);
+    clearTurns();
+    resetAskChat();
+  }, [
+    clearTranscription,
+    clearTurns,
+    resetAskChat,
+    setCompletion,
+    setError,
+    stop,
+  ]);
+
+  const isSummarizing = isLoading && activeFlag === FLAGS.SUMMARIZER;
+  const isCopilotGenerating = isLoading && !isSummarizing;
+  const activeTurn = activeTurnIndex >= 0 ? turns[activeTurnIndex] : undefined;
+  const isSummaryOutput =
+    isSummarizing || (activeTurn?.kind === "summarizer" && Boolean(completion));
+
+  const hasSessionData =
+    transcriptionSegments.length > 0 ||
+    completion.length > 0 ||
+    turns.length > 0 ||
+    askMessages.length > 0;
+
+  if (!isClientReady) {
+    return <CopilotSkeleton />;
+  }
+
+  const displayError = error ?? (contextError ? new Error(contextError) : null);
+
+  return (
+    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden px-3 py-3 sm:px-4 sm:py-4">
+      {displayError && (
+        <AlertBanner
+          message={displayError.message}
+          className="fixed left-1/2 top-12 z-[60] max-w-md -translate-x-1/2 rounded-md animate-fade-in-scale"
+          action={
+            canRegenerate && error ? (
+              <button
+                type="button"
+                className="underline underline-offset-2"
+                onClick={() => void regenerate()}
+              >
+                Retry
+              </button>
+            ) : undefined
+          }
+        />
+      )}
+
+      <ContextCard
+        interviewNotes={interviewNotes}
+        onInterviewNotesChange={setInterviewNotes}
+        resumeText={resumeText}
+        resumeFileName={resumeFileName}
+        jobDescription={jobDescription}
+        onJobDescriptionChange={setJobDescription}
+        onResumeParsed={setResumeParsed}
+        onClearResume={clearResume}
+        isSaving={isSaving}
+        isLoading={contextLoading}
+        formRef={formRef}
+        activeFlag={activeFlag}
+        isLoadingGenerate={isLoading}
+        autoAnswer={autoAnswer}
+        autoAnswerStatus={autoAnswerStatus}
+        onToggleAutoAnswer={() => setAutoAnswer(!autoAnswer)}
+        onSubmit={submit}
+        onStop={stop}
+        onNewSession={handleNewSession}
+        hasSessionData={hasSessionData}
+        hasTranscript={transcriptionSegments.length > 0}
+      />
+
+      <div className="mt-3 flex min-h-0 flex-1 flex-col gap-0 overflow-hidden rounded-lg border border-border-default bg-transparent md:flex-row">
+        <div className="flex min-h-[200px] min-w-0 flex-1 flex-col border-border-default md:max-w-[45%] md:border-r">
+          <TranscriptionCard
+            transcriptionBoxRef={transcriptionBoxRef}
+            segments={transcriptionSegments}
+            isRecording={sessionState === "live"}
+            onClear={clearTranscription}
+            onScroll={handleTranscriptScroll}
+            showLatest={showLatest}
+            onJumpToLatest={scrollToLatest}
+            hasRestoredTranscript={hasRestoredTranscript}
+            focusedQuestion={focusedQuestion}
+            onAnswerLine={handleAnswerLine}
+            onSummarize={handleSummarize}
+            isSummarizing={isSummarizing}
+            summarizeDisabled={isCopilotGenerating}
+          />
+        </div>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <OutputCard
+            completion={completion}
+            onSave={handleSave}
+            focusedQuestion={focusedQuestion}
+            isSummary={isSummaryOutput}
+            turnsCount={turns.length}
+            activeTurnIndex={activeTurnIndex}
+            canGoPrevTurn={canGoPrevTurn}
+            canGoNextTurn={canGoNextTurn}
+            onPrevTurn={goPrevTurn}
+            onNextTurn={goNextTurn}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CopilotSkeleton() {
+  return (
+    <div className="space-y-3 p-4">
+      <div className="surface-panel h-24 animate-skeleton" />
+      <div className="mt-3 flex min-h-[320px] gap-0 overflow-hidden rounded-lg border border-border-default bg-transparent">
+        <div className="min-h-0 flex-1 border-r border-border-default p-4">
+          <div className="mb-3 h-3 w-32 animate-skeleton rounded" />
+          <div className="h-full min-h-[200px] animate-skeleton rounded-md" />
+        </div>
+        <div className="min-h-0 flex-1 p-4">
+          <div className="mb-3 h-3 w-20 animate-skeleton rounded" />
+          <div className="h-full min-h-[200px] animate-skeleton rounded-md" />
+        </div>
+      </div>
+    </div>
+  );
+}

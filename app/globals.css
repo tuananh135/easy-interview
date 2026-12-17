@@ -1,0 +1,283 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+:root {
+  --surface-base: oklch(0.14 0.008 75);
+  --surface-raised: oklch(0.18 0.008 75);
+  --surface-overlay: oklch(0.22 0.008 75);
+
+  --border-default: oklch(0.35 0.006 75 / 0.35);
+  --border-subtle: oklch(0.3 0.006 75 / 0.2);
+  --border-strong: oklch(0.4 0.006 75 / 0.45);
+
+  --text-primary: oklch(0.93 0.005 75);
+  --text-secondary: oklch(0.65 0.006 75);
+  --text-tertiary: oklch(0.48 0.006 75);
+
+  --accent: oklch(0.62 0.12 155);
+  --accent-hover: oklch(0.58 0.12 155);
+  --accent-muted: oklch(0.62 0.12 155 / 0.12);
+  --accent-foreground: oklch(0.98 0.005 75);
+  --accent-text: oklch(0.78 0.1 155);
+
+  --destructive: oklch(0.65 0.18 25);
+  --destructive-muted: oklch(0.65 0.18 25 / 0.12);
+  --warning: oklch(0.75 0.14 85);
+  --info: oklch(0.65 0.12 240);
+
+  --app-backdrop-opacity: 1;
+}
+
+@theme {
+  --font-sans:
+    var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Segoe UI",
+    system-ui, sans-serif;
+  --font-mono:
+    var(--font-geist-mono), ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+    Consolas, monospace;
+
+  --color-surface-base: oklch(0.14 0.008 75);
+  --color-surface-raised: oklch(0.18 0.008 75);
+  --color-surface-elevated: oklch(0.2 0.008 75);
+  --color-surface-overlay: oklch(0.22 0.008 75);
+  --color-surface-inset: oklch(0.12 0.008 75);
+  --color-surface-active: oklch(0.25 0.008 75);
+
+  --color-border-default: oklch(0.35 0.006 75 / 0.35);
+  --color-border-subtle: oklch(0.3 0.006 75 / 0.2);
+  --color-border-strong: oklch(0.4 0.006 75 / 0.45);
+
+  --color-text-primary: oklch(0.93 0.005 75);
+  --color-text-secondary: oklch(0.65 0.006 75);
+  --color-text-tertiary: oklch(0.48 0.006 75);
+
+  --color-accent: oklch(0.62 0.12 155);
+  --color-accent-hover: oklch(0.58 0.12 155);
+  --color-accent-muted: oklch(0.62 0.12 155 / 0.12);
+  --color-accent-foreground: oklch(0.98 0.005 75);
+  --color-accent-text: oklch(0.78 0.1 155);
+
+  --color-signal-copilot: oklch(0.72 0.14 65);
+  --color-signal-ask: oklch(0.65 0.12 240);
+  --color-signal-notes: oklch(0.55 0.006 75);
+
+  --color-destructive: oklch(0.65 0.18 25);
+  --color-destructive-muted: oklch(0.65 0.18 25 / 0.12);
+  --color-warning: oklch(0.75 0.14 85);
+  --color-info: oklch(0.65 0.12 240);
+  --color-ring: oklch(0.62 0.12 155 / 0.35);
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+
+  --animate-recording-pulse: recording-pulse 1.5s ease-in-out infinite;
+}
+
+html {
+  background-color: transparent;
+  color-scheme: dark;
+  accent-color: var(--accent);
+}
+
+::selection {
+  background-color: oklch(0.62 0.12 155 / 0.28);
+  color: var(--text-primary);
+}
+
+.app-page-bg {
+  background: linear-gradient(
+    to bottom,
+    oklch(0.13 0.008 75),
+    oklch(0.14 0.008 75)
+  );
+}
+
+.eco-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--border-default);
+  background: var(--surface-overlay);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.eco-pill--green {
+  color: var(--accent-text);
+  border-color: oklch(0.62 0.12 155 / 0.3);
+  background: var(--accent-muted);
+}
+
+.eco-pill--amber {
+  color: var(--warning);
+  border-color: oklch(0.75 0.14 85 / 0.3);
+  background: oklch(0.75 0.14 85 / 0.12);
+}
+
+.eco-pill--blue {
+  color: var(--info);
+  border-color: oklch(0.65 0.12 240 / 0.3);
+  background: oklch(0.65 0.12 240 / 0.12);
+}
+
+.app-toolbar {
+  background-color: color-mix(
+    in oklch,
+    var(--surface-raised) calc(var(--app-backdrop-opacity, 1) * 92%),
+    transparent
+  );
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -1000px 0;
+  }
+  100% {
+    background-position: 1000px 0;
+  }
+}
+
+.animate-skeleton {
+  background: linear-gradient(
+    90deg,
+    oklch(0.2 0.008 75) 25%,
+    oklch(0.24 0.008 75) 50%,
+    oklch(0.2 0.008 75) 75%
+  );
+  background-size: 1000px 100%;
+  animation: shimmer 2s infinite;
+}
+
+@keyframes fadeInScale {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-fade-in-scale {
+  animation: fadeInScale 0.15s ease-out;
+}
+
+@keyframes recording-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+@layer components {
+  .titlebar-chrome {
+    background-color: color-mix(
+      in oklch,
+      var(--surface-raised) calc(var(--app-backdrop-opacity, 1) * 94%),
+      transparent
+    );
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border-subtle);
+    box-shadow: 0 1px 0 oklch(0 0 0 / 0.2);
+  }
+
+  .surface-panel {
+    background-color: var(--surface-raised);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  .custom-scrollbar::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+
+  .custom-scrollbar::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .custom-scrollbar::-webkit-scrollbar-thumb {
+    background-color: var(--border-default);
+    border-radius: 9999px;
+  }
+
+  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+    background-color: var(--text-tertiary);
+  }
+}
+
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes scroll-fade-top {
+  0% {
+    --fade-start: 0px;
+  }
+  6%,
+  100% {
+    --fade-start: 18px;
+  }
+}
+
+@keyframes scroll-fade-bottom {
+  0%,
+  94% {
+    --fade-end: 18px;
+  }
+  100% {
+    --fade-end: 0px;
+  }
+}
+
+.scroll-fade-y {
+  --fade-start: 0px;
+  --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--fade-start),
+    #000 calc(100% - var(--fade-end)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--fade-start),
+    #000 calc(100% - var(--fade-end)),
+    transparent 100%
+  );
+}
+
+@supports (animation-timeline: scroll()) {
+  .scroll-fade-y {
+    animation:
+      scroll-fade-top linear both,
+      scroll-fade-bottom linear both;
+    animation-timeline: scroll(self), scroll(self);
+  }
+}

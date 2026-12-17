@@ -1,0 +1,671 @@
+"use client";
+
+import {
+  ArrowUp,
+  Camera,
+  Check,
+  Copy,
+  Download,
+  Image as ImageIcon,
+  Mic,
+  Plus,
+  Sparkles,
+  Square,
+  X,
+} from "lucide-react";
+import { trackAnalyticsEvent } from "@/lib/analytics";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useAppBackdrop } from "@/components/AppBackdropContext";
+import { AskListeningBanner } from "@/components/ask/AskListeningBanner";
+import { useAskAttachments } from "@/components/ask/useAskAttachments";
+import { useAskKeyboard } from "@/components/ask/useAskKeyboard";
+import { Button } from "@/components/ui/button";
+import { ChatThread } from "@/components/ui/ChatThread";
+import { Input } from "@/components/ui/input";
+import { formatShortcut, Kbd } from "@/components/ui/Kbd";
+import { LevelMeter } from "@/components/ui/LevelMeter";
+import { useSharedAskChat } from "@/components/AskChatProvider";
+import { useInterviewContext } from "@/components/InterviewContextProvider";
+import { useTab } from "@/components/TabContext";
+import type { GlobalShortcutAction } from "@/electron";
+import { useAskMic } from "@/hooks/useAskMic";
+import { GLOBAL_SHORTCUT_DOM_EVENT } from "@/hooks/useGlobalShortcuts";
+import { useMicPushToTalk } from "@/hooks/useMicPushToTalk";
+import { hasAttachedContext } from "@/lib/prompt-context";
+import {
+  copyToClipboard,
+  downloadTextFile,
+  isEditableTarget,
+} from "@/lib/browser-utils";
+import { MAX_IMAGES } from "@/lib/constant";
+import { cn } from "@/lib/utils";
+import {
+  overlayErrorBlock,
+  overlayInput,
+  overlayTextShadow,
+} from "@/components/compact/compactTextStyles";
+import { VISION_FALLBACK_PROMPT } from "@/lib/vision-screenshot";
+
+interface QuestionAssistantProps {
+  isActive?: boolean;
+}
+
+export function QuestionAssistant({
+  isActive = false,
+}: QuestionAssistantProps) {
+  const { isElectron } = useAppBackdrop();
+  const { compactMode, setActiveTab } = useTab();
+  const [question, setQuestion] = useState("");
+  const [copiedThread, setCopiedThread] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const stickToTopRef = useRef(true);
+
+  const chat = useSharedAskChat();
+  const { messages, isLoading, send, abort, reset, regenerate, canRegenerate } =
+    chat;
+  const { resumeText, jobDescription, interviewNotes } = useInterviewContext();
+  const contextAttached = hasAttachedContext({ resumeText, jobDescription });
+  const hasNotes = !!interviewNotes.trim();
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const error = chat.error ?? captureError;
+
+  const micPrefixRef = useRef<string>("");
+
+  const {
+    attachedImages,
+    isCapturing,
+    removeImageAt,
+    clearAttachedImages,
+    captureScreen: handleCaptureScreen,
+  } = useAskAttachments({
+    bridgeEnabled: !compactMode,
+    inputRef,
+    surface: "full",
+    onError: setCaptureError,
+  });
+
+  // Track the length of the last message's text so the effect re-runs as
+  // tokens stream in (chat.messages identity doesn't change between
+  // setMessages calls in the same array shape — but the array length and
+  // tail text length DO change, which is what we want).
+  const lastMessageText =
+    messages.length > 0 ? messages[messages.length - 1].text : "";
+
+  // Auto-scroll to the newest turn while a new turn appears / streams, unless the
+  // user has scrolled up to re-read an earlier answer. The deps are
+  // there to TRIGGER this effect on every token / new turn — the effect
+  // body itself reads them only through scrollRef, which biome's
+  // useExhaustiveDependencies can't see.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: deps drive re-run, not body reads
+  useEffect(() => {
+    if (!scrollRef.current) return;
+    if (!stickToTopRef.current) return;
+    scrollRef.current.scrollTop = 0;
+  }, [messages.length, lastMessageText, isLoading]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromTop = el.scrollTop;
+    const atTop = distanceFromTop < 24;
+    stickToTopRef.current = atTop;
+    setShowScrollTop(!atTop && el.scrollHeight > el.clientHeight + 80);
+  }, []);
+
+  const scrollToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: 0, behavior: "smooth" });
+    stickToTopRef.current = true;
+    setShowScrollTop(false);
+  }, []);
+
+  const submitQuestion = useCallback(
+    async (textOverride?: string) => {
+      if (isLoading) return;
+      const raw = textOverride ?? question;
+      if (!raw.trim() && attachedImages.length === 0) return;
+
+      stickToTopRef.current = true;
+      setShowScrollTop(false);
+
+      const turnNumber = messages.length / 2 + 1;
+      trackAnalyticsEvent("question_asked", {
+        question_length: raw.length,
+        has_image: attachedImages.length > 0,
+        image_count: attachedImages.length,
+        chat_turn: Math.floor(turnNumber),
+        is_follow_up: messages.length > 0,
+      });
+
+      const effectivePrompt = raw.trim() || VISION_FALLBACK_PROMPT;
+      const imagesSnapshot =
+        attachedImages.length > 0 ? [...attachedImages] : undefined;
+
+      setQuestion("");
+      clearAttachedImages();
+      micPrefixRef.current = "";
+
+      await send({ text: effectivePrompt, images: imagesSnapshot });
+    },
+    [
+      attachedImages,
+      clearAttachedImages,
+      isLoading,
+      messages.length,
+      question,
+      send,
+    ],
+  );
+
+  // Mic-driven dictation. Interim transcripts live-update the question
+  // input; on `stop()` (commit) we finalize and auto-submit. `cancel()`
+  // (drag-off / window blur) clears the WS without submitting.
+  const askMic = useAskMic({
+    onTranscript: (text) => {
+      setQuestion(micPrefixRef.current + text);
+    },
+    onFinal: (finalText) => {
+      const merged = (micPrefixRef.current + finalText).trim();
+      void submitQuestion(merged);
+    },
+  });
+
+  // Captured at arm-time so a user who's already typed something can hold
+  // the mic, dictate more, and the captured prefix is preserved.
+  const onMicArm = useCallback(() => {
+    micPrefixRef.current = question ? `${question} ` : "";
+  }, [question]);
+
+  // Push-to-talk: hold the mic button — or Space anywhere (Ctrl+Space
+  // as an override when the textarea has content) — to record. Release
+  // auto-submits. Disabled while a completion is in flight so a stray
+  // hold can't kick off a duplicate request mid-stream.
+  const ptt = useMicPushToTalk(askMic, {
+    onArm: onMicArm,
+    enableHotkey: isActive,
+    disabled: isLoading,
+  });
+
+  useEffect(() => {
+    if (compactMode) return;
+    const onGlobalAction = (event: Event) => {
+      const action = (event as CustomEvent<GlobalShortcutAction>).detail;
+      if (action !== "toggle-ask-mic") return;
+      if (askMic.isActive) {
+        askMic.stop();
+      } else if (!isLoading) {
+        onMicArm();
+        void askMic.start();
+      }
+    };
+    window.addEventListener(GLOBAL_SHORTCUT_DOM_EVENT, onGlobalAction);
+    return () =>
+      window.removeEventListener(GLOBAL_SHORTCUT_DOM_EVENT, onGlobalAction);
+  }, [askMic, compactMode, isLoading, onMicArm]);
+
+  // Declared up here (above the keydown effect) so the effect's dep
+  // array can reference these without hitting a temporal-dead-zone
+  // error during render.
+  const handleStop = useCallback(
+    (e?: React.MouseEvent<HTMLButtonElement>) => {
+      // Belt + braces: prevent the click from bubbling up and triggering
+      // a form submit (which would restart the request), and blur the
+      // button so a subsequent Enter key press doesn't re-activate it.
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.currentTarget.blur();
+      }
+      abort();
+    },
+    [abort],
+  );
+
+  // Start a brand new conversation — clears the thread, any in-flight
+  // stream, the composer text, and attached screenshots. Wired both to
+  // the toolbar button and to Mod+Shift+N for keyboard discoverability.
+  const handleNewChat = useCallback(() => {
+    reset();
+    setQuestion("");
+    clearAttachedImages();
+    setShowScrollTop(false);
+    stickToTopRef.current = true;
+    inputRef.current?.focus();
+    trackAnalyticsEvent("ask_new_chat");
+  }, [clearAttachedImages, reset]);
+
+  const formatThreadMarkdown = useCallback(() => {
+    return messages
+      .filter((m) => m.text.trim())
+      .map(
+        (m) =>
+          `### ${m.role === "user" ? "Question" : "Answer"}\n\n${m.text.trim()}`,
+      )
+      .join("\n\n---\n\n");
+  }, [messages]);
+
+  const handleCopyThread = useCallback(async () => {
+    const md = formatThreadMarkdown();
+    if (!md) return;
+    if (await copyToClipboard(md)) {
+      trackAnalyticsEvent("ask_thread_copied", {
+        turn_count: Math.floor(messages.length / 2),
+      });
+      setCopiedThread(true);
+      setTimeout(() => setCopiedThread(false), 1800);
+    }
+  }, [formatThreadMarkdown, messages.length]);
+
+  const handleExportThread = useCallback(() => {
+    const md = formatThreadMarkdown();
+    if (!md) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    downloadTextFile(md, `ask-ai-thread-${stamp}.md`);
+    trackAnalyticsEvent("ask_thread_exported", {
+      format: "markdown",
+      turn_count: Math.floor(messages.length / 2),
+    });
+  }, [formatThreadMarkdown, messages.length]);
+
+  useAskKeyboard({
+    enabled: isActive,
+    isMicActive: askMic.isActive,
+    isChatStreaming: isLoading,
+    onMicCancel: () => ptt.cancel(),
+    onChatAbort: () => abort(),
+    onNewChat: handleNewChat,
+    onEscapeFallback: () => {
+      if (question) {
+        setQuestion("");
+        return true;
+      }
+      return false;
+    },
+  });
+
+  useEffect(() => {
+    if (!isActive) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key.toLowerCase() === "k" &&
+        !isEditableTarget(e.target) &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isActive]);
+
+  useEffect(() => {
+    if (isActive) {
+      setTimeout(() => {
+        inputRef.current?.focus();
+      }, 10);
+    }
+  }, [isActive]);
+
+  const handleSubmit = useCallback(
+    (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void submitQuestion();
+    },
+    [submitQuestion],
+  );
+
+  const hasContent = messages.length > 0 || isLoading || !!error;
+
+  return (
+    <div className="w-full h-full flex flex-col overflow-hidden">
+      <div className="shrink-0 app-toolbar">
+        <div className="w-full max-w-3xl mx-auto px-3 pt-2 pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {resumeText?.trim() && (
+                <span className="eco-pill eco-pill--blue">Resume</span>
+              )}
+              {jobDescription.trim() && <span className="eco-pill">JD</span>}
+              {hasNotes && !contextAttached && (
+                <span className="eco-pill eco-pill--green">Notes</span>
+              )}
+              {!contextAttached && !hasNotes && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("copilot")}
+                  className="text-[11px] text-text-tertiary transition-colors hover:text-text-secondary cursor-pointer"
+                >
+                  No saved context ·{" "}
+                  <span className="underline underline-offset-2">
+                    Add in Copilot
+                  </span>
+                </button>
+              )}
+              {messages.length > 0 && (
+                <span className="font-mono text-[10px] tabular-nums text-text-tertiary">
+                  · {Math.ceil(messages.length / 2)} turn
+                  {messages.length > 2 ? "s" : ""}
+                </span>
+              )}
+            </div>
+            {messages.length > 0 && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyThread()}
+                  aria-label="Copy thread as Markdown"
+                  title="Copy thread as Markdown"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle px-2 py-1 text-[10px] text-text-tertiary transition-colors hover:border-accent/30 hover:bg-accent-muted hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {copiedThread ? (
+                    <Check className="w-2.5 h-2.5 text-accent-text" />
+                  ) : (
+                    <Copy className="w-2.5 h-2.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {copiedThread ? "Copied" : "Copy"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportThread}
+                  aria-label="Export thread as Markdown"
+                  title="Export thread as Markdown (.md)"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle px-2 py-1 text-[10px] text-text-tertiary transition-colors hover:border-accent/30 hover:bg-accent-muted hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <Download className="w-2.5 h-2.5" />
+                  <span className="hidden sm:inline">Export</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  aria-label="Start a new chat"
+                  title={`Start a new chat (${formatShortcut(["Mod", "Shift", "N"])})`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle px-2 py-1 text-[10px] text-text-tertiary transition-colors hover:border-accent/30 hover:bg-accent-muted hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <Plus className="w-2.5 h-2.5" />
+                  <span>New chat</span>
+                  <Kbd
+                    keys={["Mod", "Shift", "N"]}
+                    size="xs"
+                    className="hidden md:inline-flex ml-0.5 text-text-tertiary"
+                  />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Attached screenshots: horizontal row of thumbnails with a per-thumb
+              remove button. Cap is MAX_IMAGES; the small counter on the right
+              hints at the remaining slots so the cap isn't surprising. */}
+          {attachedImages.length > 0 && (
+            <div className="mb-1.5 flex items-center gap-2 rounded-lg border border-accent/20 bg-accent-muted/40 p-1.5 animate-fade-in-scale">
+              <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto custom-scrollbar">
+                {attachedImages.map((src, idx) => (
+                  <div
+                    key={`${src.length}-${src.slice(-32)}`}
+                    className="relative shrink-0 group"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={src}
+                      alt={`Attached screenshot ${idx + 1}`}
+                      className="w-12 h-8 object-cover rounded-md border border-border-default"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeImageAt(idx)}
+                      aria-label={`Remove screenshot ${idx + 1}`}
+                      className="absolute -top-1.5 -right-1.5 rounded-full border border-border-default bg-surface-raised p-0.5 text-text-secondary opacity-85 transition-opacity hover:bg-surface-elevated hover:text-text-primary hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <p className="flex shrink-0 items-center gap-1 pr-1 text-[10px] font-medium text-accent-text">
+                <ImageIcon className="w-3 h-3" />
+                {attachedImages.length}/{MAX_IMAGES}
+              </p>
+            </div>
+          )}
+
+          {/* Live "listening" banner while a hold is active — gives the
+              user an unambiguous "yes, the mic is on right now" signal,
+              with a live audio-level meter so they can see their voice
+              register even if they haven't said enough to transcribe yet.
+              Critical UX: without this, a silently denied mic permission
+              looks identical to "I just haven't talked yet". */}
+          <AskListeningBanner askMic={askMic} ptt={ptt} density="default" />
+
+          <form
+            onSubmit={handleSubmit}
+            className="flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-elevated/60 p-1.5"
+          >
+            <Input
+              ref={inputRef}
+              id="ask-ai-input"
+              name="question"
+              aria-label="Ask AI question"
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              placeholder={
+                askMic.state === "recording"
+                  ? "Listening… speak your question"
+                  : attachedImages.length > 0
+                    ? "Add a question (optional) or press Enter…"
+                    : "Ask the AI anything…"
+              }
+              disabled={isLoading}
+              className="h-9 min-w-0 flex-1 border-0 bg-transparent px-2.5 text-xs shadow-none focus-visible:ring-0 focus-visible:ring-offset-0"
+            />
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                {...ptt.pointerHandlers}
+                {...ptt.keyboardHandlers}
+                disabled={isLoading}
+                aria-label="Tap to start recording, hold to push-to-talk"
+                aria-pressed={askMic.state === "recording"}
+                title={
+                  askMic.state === "recording"
+                    ? ptt.isTapLocked
+                      ? `Tap to stop & send (or ${formatShortcut(["Space"])})`
+                      : "Release to send"
+                    : `Tap to start · Hold to push-to-talk (${formatShortcut(["Space"])})`
+                }
+                className={cn(
+                  "relative flex shrink-0 items-center gap-1 rounded-md p-1.5 transition-all select-none touch-none cursor-pointer",
+                  askMic.state === "recording"
+                    ? ptt.isTapLocked
+                      ? "bg-destructive-muted text-destructive ring-2 ring-destructive/50"
+                      : "bg-destructive-muted text-destructive ring-2 ring-destructive/30"
+                    : askMic.state === "fetching-key" ||
+                        askMic.state === "connecting"
+                      ? "animate-pulse bg-accent-muted text-accent-text"
+                      : "text-text-tertiary hover:bg-surface-overlay hover:text-text-primary",
+                )}
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <Kbd
+                  keys="Space"
+                  size="xs"
+                  className="ml-0.5 hidden text-text-secondary sm:inline-flex"
+                />
+                {askMic.state === "recording" && (
+                  <LevelMeter
+                    level={askMic.level}
+                    activeClassName="bg-destructive"
+                    inactiveClassName="bg-destructive/25"
+                    className="h-3"
+                  />
+                )}
+              </button>
+              {isElectron && (
+                <button
+                  type="button"
+                  onClick={handleCaptureScreen}
+                  disabled={
+                    isLoading ||
+                    isCapturing ||
+                    attachedImages.length >= MAX_IMAGES
+                  }
+                  aria-label="Attach screenshot"
+                  title={
+                    attachedImages.length >= MAX_IMAGES
+                      ? `Maximum ${MAX_IMAGES} screenshots attached`
+                      : `Attach screenshot (${formatShortcut(["Mod", "Shift", "1"])})`
+                  }
+                  className={cn(
+                    "flex shrink-0 items-center gap-1 rounded-md p-1.5 transition-colors cursor-pointer",
+                    isCapturing
+                      ? "animate-pulse text-accent-text"
+                      : attachedImages.length > 0
+                        ? "bg-accent-muted text-accent-text"
+                        : "text-text-tertiary hover:bg-surface-overlay hover:text-text-primary",
+                  )}
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  <Kbd
+                    keys={["Mod", "Shift", "1"]}
+                    size="xs"
+                    className="ml-0.5 hidden text-accent-text/90 xl:inline-flex"
+                  />
+                </button>
+              )}
+            </div>
+            <Button
+              type={isLoading ? "button" : "submit"}
+              disabled={
+                !isLoading && !question.trim() && attachedImages.length === 0
+              }
+              onClick={isLoading ? handleStop : undefined}
+              title={isLoading ? "Stop (Esc)" : "Ask (Enter)"}
+              className={cn(
+                "h-9 shrink-0 px-3 text-xs",
+                isLoading && "bg-destructive hover:bg-destructive/90",
+              )}
+              variant={isLoading ? "destructive" : "default"}
+            >
+              {isLoading ? (
+                <span className="flex items-center gap-1">
+                  <Square className="w-3 h-3" />
+                  Stop
+                  <Kbd keys="Esc" size="xs" className="text-white/80 ml-0.5" />
+                </span>
+              ) : (
+                <span className="flex items-center gap-1">
+                  <Sparkles className="w-3 h-3" />
+                  Ask
+                </span>
+              )}
+            </Button>
+          </form>
+
+          {/* Mic-specific surface error (separate from generic completion errors). */}
+          {askMic.error && (
+            <p className="mt-2 text-[11px] text-destructive">{askMic.error}</p>
+          )}
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0 relative">
+        <div
+          ref={scrollRef}
+          data-copilot-scroll
+          onScroll={handleScroll}
+          className="h-full overflow-y-auto custom-scrollbar"
+        >
+          <div className="w-full max-w-3xl mx-auto px-3 py-3 pb-8">
+            {error && (
+              <div
+                className={`mb-2 p-2 text-xs text-destructive animate-fade-in-scale ${overlayErrorBlock}`}
+              >
+                <span>{error}</span>
+                {canRegenerate && !isLoading && (
+                  <button
+                    type="button"
+                    onClick={() => void regenerate()}
+                    className="ml-2 underline underline-offset-2 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Conversation thread. Each user/assistant pair is rendered
+                as a bubble; the pending assistant bubble at the tail
+                shows a typing indicator until tokens arrive, then a
+                blinking caret while text streams. */}
+            {messages.length > 0 && (
+              <ChatThread messages={messages} density="compact" />
+            )}
+
+            {!hasContent && (
+              <div className="flex flex-col items-center text-center pt-6 pb-4 space-y-4">
+                <div className="grid grid-cols-2 gap-2.5 max-w-lg w-full">
+                  {[
+                    "Tell me about yourself",
+                    "Why this company?",
+                    "Describe a challenge you overcame",
+                    "What are your strengths?",
+                  ].map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      onClick={() => setQuestion(suggestion)}
+                      className={`rounded-md border border-border-default px-3 py-2.5 text-left text-xs text-text-secondary transition-colors hover:border-border-strong hover:bg-surface-overlay hover:text-text-primary cursor-pointer ${overlayInput} ${overlayTextShadow}`}
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] text-text-tertiary">
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd keys="Space" size="xs" />
+                    <span>talk</span>
+                  </span>
+                  {isElectron && (
+                    <span className="inline-flex items-center gap-1">
+                      <Kbd keys={["Mod", "Shift", "1"]} size="xs" />
+                      <span>screenshot</span>
+                    </span>
+                  )}
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd keys="Esc" size="xs" />
+                    <span>stop</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd keys={["Mod", "Shift", "N"]} size="xs" />
+                    <span>new chat</span>
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {showScrollTop && (
+          <button
+            type="button"
+            onClick={scrollToLatest}
+            aria-label="Scroll to latest"
+            className="animate-fade-in-scale absolute bottom-4 right-4 z-10 flex items-center gap-1.5 rounded-full border border-accent/35 bg-surface-elevated px-3 py-1.5 text-[11px] text-accent-text shadow-lg transition-colors hover:bg-surface-active focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
+          >
+            <ArrowUp className="h-3 w-3" />
+            Latest
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

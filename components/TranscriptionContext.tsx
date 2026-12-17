@@ -1,0 +1,504 @@
+"use client";
+
+/**
+ * Owns the live STT session, native WebAudio speech-bandpass VAD/level meter,
+ * and answer-cursor tracking for the entire app.
+ */
+
+import { trackAnalyticsEvent } from "@/lib/analytics";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useAppBackdrop } from "@/components/AppBackdropContext";
+import { useClientReady } from "@/hooks/useClientReady";
+import { scrubSecrets } from "@/lib/api-errors";
+import {
+  type DeepgramSessionHandle,
+  type SessionState,
+  startDeepgramSession,
+} from "@/lib/transcription/deepgramSession";
+import { mergeSegments } from "@/lib/transcription/segmentMerger";
+import {
+  clearPersistedSegments,
+  loadPersistedSegments,
+  loadPersistedSegmentsAsync,
+  persistSegments,
+} from "@/lib/transcription/transcript-persistence";
+import type { TranscriptionSegment } from "@/lib/types";
+
+interface TranscriptionContextValue {
+  transcribedText: string;
+  transcriptionSegments: TranscriptionSegment[];
+  sessionState: SessionState;
+  errorMessage: string | null;
+  isElectron: boolean | null;
+  isClientReady: boolean;
+  isActive: boolean;
+  isBusy: boolean;
+  isReconnecting: boolean;
+  isSpeaking: boolean;
+  utteranceSeq: number;
+  answerCursorIndex: number;
+  markAnsweredUpTo: (segmentCount?: number) => void;
+  startSession: () => Promise<void>;
+  stopSession: () => void;
+  clearTranscription: () => void;
+  dismissError: () => void;
+  /** Read-at-submit access to the transcript without subscribing to
+   *  per-interim updates (submit callbacks stay referentially stable). */
+  getTranscribedText: () => string;
+  /** Read-at-submit access to raw transcription segments without subscribing
+   *  to per-interim updates. */
+  getTranscriptionSegments: () => TranscriptionSegment[];
+  /** True when the last transcript was restored from local storage. */
+  hasRestoredTranscript: boolean;
+}
+
+const TranscriptionContext = createContext<TranscriptionContextValue | null>(
+  null,
+);
+const AudioLevelContext = createContext<number>(0);
+
+const SPEECH_THRESHOLD = 0.045;
+const SILENCE_HANGOVER_MS = 900;
+const UTTERANCE_DEBOUNCE_MS = 650;
+
+export function TranscriptionProvider({ children }: { children: ReactNode }) {
+  const isClientReady = useClientReady();
+  const { isElectron } = useAppBackdrop();
+
+  const [sessionState, setSessionState] = useState<SessionState>("idle");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [transcribedText, setTranscribedText] = useState<string>("");
+  const [transcriptionSegments, setTranscriptionSegments] = useState<
+    TranscriptionSegment[]
+  >([]);
+  const [hasRestoredTranscript, setHasRestoredTranscript] = useState(false);
+
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [utteranceSeq, setUtteranceSeq] = useState(0);
+  const [answerCursorIndex, setAnswerCursorIndex] = useState(0);
+
+  const transcribedTextRef = useRef("");
+  transcribedTextRef.current = transcribedText;
+  const getTranscribedText = useCallback(() => transcribedTextRef.current, []);
+
+  const transcriptionSegmentsRef = useRef(transcriptionSegments);
+  transcriptionSegmentsRef.current = transcriptionSegments;
+  const getTranscriptionSegments = useCallback(
+    () => transcriptionSegmentsRef.current,
+    [],
+  );
+  const answerCursorIndexRef = useRef(answerCursorIndex);
+  answerCursorIndexRef.current = answerCursorIndex;
+
+  const sessionHandleRef = useRef<DeepgramSessionHandle | null>(null);
+  const segmentCounterRef = useRef<number>(0);
+  const sessionIdRef = useRef<number>(0);
+  const clearedOrStartedRef = useRef(false);
+
+  const lastSignaledSigRef = useRef<string>("");
+  const lastUtteranceBumpAtRef = useRef<number>(0);
+
+  // Native WebAudio bandpass + RMS analyser handle.
+  const audioMonitorCleanupRef = useRef<(() => void) | null>(null);
+
+  const stopAudioMonitor = useCallback(() => {
+    if (audioMonitorCleanupRef.current) {
+      audioMonitorCleanupRef.current();
+      audioMonitorCleanupRef.current = null;
+    }
+    setAudioLevel(0);
+    setIsSpeaking(false);
+  }, []);
+
+  const bumpUtteranceSeqIfPending = useCallback(() => {
+    const segs = transcriptionSegmentsRef.current;
+    if (segs.length <= answerCursorIndexRef.current) return;
+
+    const lastSeg = segs[segs.length - 1];
+    const sig = `${segs.length}:${lastSeg?.id ?? ""}:${lastSeg?.text.trim() ?? ""}`;
+    if (!lastSeg?.text.trim() || sig === lastSignaledSigRef.current) return;
+
+    const now = Date.now();
+    if (now - lastUtteranceBumpAtRef.current < UTTERANCE_DEBOUNCE_MS) return;
+
+    lastSignaledSigRef.current = sig;
+    lastUtteranceBumpAtRef.current = now;
+    setUtteranceSeq((n) => n + 1);
+  }, []);
+
+  const startAudioMonitor = useCallback(
+    (stream: MediaStream | null) => {
+      stopAudioMonitor();
+      if (!stream || typeof window === "undefined") return;
+
+      const AudioCtxCtor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtxCtor) return;
+
+      let ctx: AudioContext | null = null;
+      let source: MediaStreamAudioSourceNode | null = null;
+      let bandpass: BiquadFilterNode | null = null;
+      let analyser: AnalyserNode | null = null;
+      let timer: ReturnType<typeof setInterval> | null = null;
+
+      try {
+        ctx = new AudioCtxCtor();
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {
+            /* best-effort */
+          });
+        }
+
+        source = ctx.createMediaStreamSource(stream);
+        bandpass = ctx.createBiquadFilter();
+        bandpass.type = "bandpass";
+        bandpass.frequency.value = 1100;
+        bandpass.Q.value = 0.7;
+
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.25;
+
+        source.connect(bandpass);
+        bandpass.connect(analyser);
+
+        const buffer = new Uint8Array(analyser.fftSize);
+        let lastLevel = 0;
+        let localSpeaking = false;
+        let lastSpeechMs = 0;
+
+        timer = setInterval(() => {
+          if (!analyser) return;
+          analyser.getByteTimeDomainData(buffer);
+          let sumSq = 0;
+          for (let i = 0; i < buffer.length; i++) {
+            const v = (buffer[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / buffer.length);
+          const display = Math.min(1, rms * 4.5);
+
+          if (
+            Math.abs(display - lastLevel) >= 0.02 ||
+            (display === 0 && lastLevel !== 0)
+          ) {
+            lastLevel = display;
+            setAudioLevel(display);
+          }
+
+          const now = Date.now();
+          if (display >= SPEECH_THRESHOLD) {
+            lastSpeechMs = now;
+            if (!localSpeaking) {
+              localSpeaking = true;
+              setIsSpeaking(true);
+            }
+          } else if (
+            localSpeaking &&
+            now - lastSpeechMs >= SILENCE_HANGOVER_MS
+          ) {
+            localSpeaking = false;
+            setIsSpeaking(false);
+            bumpUtteranceSeqIfPending();
+          }
+        }, 60);
+
+        audioMonitorCleanupRef.current = () => {
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+          try {
+            source?.disconnect();
+          } catch {
+            /* ignore */
+          }
+          try {
+            bandpass?.disconnect();
+          } catch {
+            /* ignore */
+          }
+          try {
+            analyser?.disconnect();
+          } catch {
+            /* ignore */
+          }
+          analyser = null;
+          if (ctx) {
+            ctx.close().catch(() => {
+              /* ignore */
+            });
+            ctx = null;
+          }
+        };
+      } catch {
+        if (timer !== null) clearInterval(timer);
+        if (ctx) {
+          ctx.close().catch(() => {
+            /* ignore */
+          });
+        }
+      }
+    },
+    [bumpUtteranceSeqIfPending, stopAudioMonitor],
+  );
+
+  const stopHandle = useCallback(() => {
+    stopAudioMonitor();
+    if (sessionHandleRef.current) {
+      sessionHandleRef.current.stop();
+      sessionHandleRef.current = null;
+    }
+  }, [stopAudioMonitor]);
+
+  const markAnsweredUpTo = useCallback((segmentCount?: number) => {
+    const len = transcriptionSegmentsRef.current.length;
+    const target = typeof segmentCount === "number" ? segmentCount : len;
+    const clamped = Math.max(0, Math.min(target, len));
+    setAnswerCursorIndex((prev) => {
+      const next = Math.max(prev, clamped);
+      answerCursorIndexRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const startSession = useCallback(async () => {
+    clearedOrStartedRef.current = true;
+    stopHandle();
+    const thisSession = ++sessionIdRef.current;
+    setErrorMessage(null);
+
+    const handle = await startDeepgramSession({
+      isElectron: !!isElectron,
+      initialText: transcribedTextRef.current,
+      nextSegmentId: () => `segment-${segmentCounterRef.current++}`,
+      onState: (s) => {
+        if (sessionIdRef.current !== thisSession) return;
+        setSessionState(s);
+      },
+      onError: (msg) => {
+        if (sessionIdRef.current !== thisSession) return;
+        setErrorMessage(scrubSecrets(msg));
+      },
+      onTranscribedText: (updater) => {
+        if (sessionIdRef.current !== thisSession) return;
+        setTranscribedText(updater);
+      },
+      onSegment: (segment) => {
+        if (sessionIdRef.current !== thisSession) return;
+        setTranscriptionSegments((prev) => {
+          const next = mergeSegments(prev, segment);
+          transcriptionSegmentsRef.current = next;
+          return next;
+        });
+      },
+      onSpeechActivity: (speaking) => {
+        if (sessionIdRef.current !== thisSession) return;
+        setIsSpeaking(speaking);
+      },
+      onUtteranceEnd: () => {
+        if (sessionIdRef.current !== thisSession) return;
+        bumpUtteranceSeqIfPending();
+      },
+      onMediaStream: (stream) => {
+        if (sessionIdRef.current !== thisSession) return;
+        startAudioMonitor(stream);
+      },
+    });
+
+    if (sessionIdRef.current !== thisSession) {
+      handle.stop();
+      return;
+    }
+    sessionHandleRef.current = handle;
+  }, [bumpUtteranceSeqIfPending, isElectron, startAudioMonitor, stopHandle]);
+
+  const persistDirtyRef = useRef(false);
+  const lastFinalSignatureRef = useRef("");
+
+  const flushTranscriptPersist = useCallback(() => {
+    if (!persistDirtyRef.current) return;
+    persistDirtyRef.current = false;
+    persistSegments(
+      transcriptionSegmentsRef.current.filter((s) => s.isFinal !== false),
+    );
+  }, []);
+
+  useEffect(() => {
+    let finalCount = 0;
+    let lastFinal: TranscriptionSegment | null = null;
+    for (const seg of transcriptionSegments) {
+      if (seg.isFinal !== false) {
+        finalCount++;
+        lastFinal = seg;
+      }
+    }
+    const signature = lastFinal
+      ? `${finalCount}:${lastFinal.id}:${lastFinal.text}`
+      : "";
+    if (signature && signature !== lastFinalSignatureRef.current) {
+      lastFinalSignatureRef.current = signature;
+      persistDirtyRef.current = true;
+    } else if (!signature) {
+      lastFinalSignatureRef.current = "";
+    }
+  }, [transcriptionSegments]);
+
+  useEffect(() => {
+    const id = setInterval(flushTranscriptPersist, 1000);
+    return () => clearInterval(id);
+  }, [flushTranscriptPersist]);
+
+  const stopSession = useCallback(() => {
+    sessionIdRef.current++;
+    stopHandle();
+    flushTranscriptPersist();
+    setSessionState("idle");
+    trackAnalyticsEvent("recording_stopped", {
+      platform: isElectron ? "electron" : "browser",
+    });
+  }, [stopHandle, isElectron, flushTranscriptPersist]);
+
+  const clearTranscription = useCallback(() => {
+    clearedOrStartedRef.current = true;
+    persistDirtyRef.current = false;
+    lastSignaledSigRef.current = "";
+    sessionHandleRef.current?.resetText();
+    setTranscribedText("");
+    setTranscriptionSegments([]);
+    transcriptionSegmentsRef.current = [];
+    setAnswerCursorIndex(0);
+    answerCursorIndexRef.current = 0;
+    setHasRestoredTranscript(false);
+    clearPersistedSegments();
+  }, []);
+
+  const dismissError = useCallback(() => setErrorMessage(null), []);
+
+  // Hydrate synchronously from localStorage tail, then merge larger IndexedDB history if available.
+  useEffect(() => {
+    const saved = loadPersistedSegments();
+    if (saved.length > 0) {
+      setTranscriptionSegments(saved);
+      transcriptionSegmentsRef.current = saved;
+      setTranscribedText(
+        saved
+          .map((s) => s.text.trim())
+          .filter(Boolean)
+          .join(" "),
+      );
+      setHasRestoredTranscript(true);
+    }
+
+    void loadPersistedSegmentsAsync().then((idbSaved) => {
+      if (clearedOrStartedRef.current) return;
+      if (idbSaved.length > saved.length) {
+        setTranscriptionSegments(idbSaved);
+        transcriptionSegmentsRef.current = idbSaved;
+        setTranscribedText(
+          idbSaved
+            .map((s) => s.text.trim())
+            .filter(Boolean)
+            .join(" "),
+        );
+        setHasRestoredTranscript(true);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- invalidate in-flight async on unmount
+      sessionIdRef.current++;
+      stopHandle();
+    };
+  }, [stopHandle]);
+
+  const isActive = sessionState !== "idle";
+  const isReconnecting = sessionState === "reconnecting";
+  const isBusy =
+    sessionState === "fetching-key" ||
+    sessionState === "connecting" ||
+    isReconnecting;
+
+  const value = useMemo<TranscriptionContextValue>(
+    () => ({
+      transcribedText,
+      transcriptionSegments,
+      sessionState,
+      errorMessage,
+      isElectron,
+      isClientReady,
+      isActive,
+      isBusy,
+      isReconnecting,
+      isSpeaking,
+      utteranceSeq,
+      answerCursorIndex,
+      markAnsweredUpTo,
+      startSession,
+      stopSession,
+      clearTranscription,
+      dismissError,
+      getTranscribedText,
+      getTranscriptionSegments,
+      hasRestoredTranscript,
+    }),
+    [
+      transcribedText,
+      transcriptionSegments,
+      sessionState,
+      errorMessage,
+      isElectron,
+      isClientReady,
+      isActive,
+      isBusy,
+      isReconnecting,
+      isSpeaking,
+      utteranceSeq,
+      answerCursorIndex,
+      markAnsweredUpTo,
+      startSession,
+      stopSession,
+      clearTranscription,
+      dismissError,
+      getTranscribedText,
+      getTranscriptionSegments,
+      hasRestoredTranscript,
+    ],
+  );
+
+  return (
+    <TranscriptionContext.Provider value={value}>
+      <AudioLevelContext.Provider value={audioLevel}>
+        {children}
+      </AudioLevelContext.Provider>
+    </TranscriptionContext.Provider>
+  );
+}
+
+export function useAudioLevel(): number {
+  return useContext(AudioLevelContext);
+}
+
+export function useTranscription(): TranscriptionContextValue {
+  const ctx = useContext(TranscriptionContext);
+  if (!ctx) {
+    throw new Error(
+      "useTranscription must be used within a TranscriptionProvider",
+    );
+  }
+  return ctx;
+}

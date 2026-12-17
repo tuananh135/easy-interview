@@ -1,0 +1,10 @@
+Easy Interview
+Copyright 2026 otisu
+
+This product is derived from Realtime Interview Copilot
+(https://github.com/innovatorved/realtime-interview-copilot),
+Copyright 2026 Ved Prakash Gupta, licensed under the Apache License, Version 2.0.
+
+Modifications by otisu include: removal of the hosted backend, SSO sign-in,
+account approval, announcements and usage telemetry; local storage for notes
+and interview context; renaming to "Easy Interview"; and disabling auto-update.
