@@ -1,3 +1,4 @@
+// TECH DEBT: Should support Vietnamese
 /** Diarized turn grouping, interview question detection, and focus extraction. */
 
 import type { TranscriptionSegment } from "@/lib/types";

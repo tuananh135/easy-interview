@@ -2,7 +2,7 @@
   "name": "easy-interview",
   "version": "0.0.1",
   "description": "Easy Interview: real-time AI copilot for interviews (desktop app)",
-  "author": "otisu <tuananhnatsu@gmail.com>",
+  "author": "Otis <tuananhnatsu@gmail.com>",
   "private": true,
   "packageManager": "bun@1.3.10",
   "scripts": {
